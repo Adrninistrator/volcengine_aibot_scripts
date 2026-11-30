@@ -392,9 +392,12 @@ publish_online(script_id)
 - query_script_info(script_id)：一次返回 prompt 所需全字段——项目组/
   剧本名称/剧本类型（1=对话流程编排 2=纯PE型 3=Multi Agents）/
   最大对话轮次/最大模型出错次数/挂机关键词（;分隔）/LLM 模型/
-  ASR 引用热词表/ASR 上传上下文（开启/未开启）/挂载的分析Agent
-  （信息抽取/线索定级/通话总结 各 ID/名称/状态/更新时间）/
-  测试版本与线上版本发布（版本号/状态/更新时间）；
+  ASR 引用热词表/ASR 上传上下文（开启/未开启）/非真人接听识别（开关+
+  播报内容）/长期记忆-记忆 Agent（开关、ID、名称、版本、状态、记忆字段数、
+  更新时间）/挂载的分析Agent（信息抽取/线索定级/通话总结 各 ID/名称/
+  状态/更新时间）/测试版本与线上版本发布（版本号/状态/更新时间）；
+- 分析Agent 走 CloudLadder 域，取不到时降级为空并返回 analysis_agents_error，
+  其余字段照常返回；
 - 结果写入 result/{日期}/{时间_账号_查询剧本基本信息}/。
 
 **Sub Agent（Multi Agents 剧本）**
@@ -1441,6 +1444,11 @@ def query_script_info(script_id: str) -> dict:
     （开启/未开启）、**非真人接听识别开关（answer_recognize_enabled
     开启/未开启）与识别后播报内容（answer_recognize_text，三种剧本类型
     均返回，页面 UI 仅在对话流程编排提供编辑入口）**、
+    **长期记忆/记忆 Agent（2026-11-27 控制台新增；long_term_memory_enabled
+    开启/未开启 = config 是否出现 LongTermMemoryCfg，实测无独立开关字段；
+    memory_agent_id / memory_agent_name / memory_agent_version（绑定的记忆
+    Agent 版本）/ memory_agent_status（已发布/已更新待发布/未发布）/
+    memory_agent_key_count（记忆字段数）/ memory_agent_update_time）**、
     挂载的分析Agents（信息抽取/线索定级/通话总结，
     各含 ID/名称/状态/更新时间）、测试版本与线上版本发布
     （版本号/状态/更新时间）、**剧本修改时间（modify_time）与

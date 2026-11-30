@@ -42,6 +42,8 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
 
 BOT_MGMT_REFERER = f"{BASE_URL}/aibot/bot-management-llm"
+# 长期记忆（记忆 Agent）管理页 referer（2026-11-27 新增能力）
+MEMORY_MGMT_REFERER = f"{BASE_URL}/aibot/long-term-memory-manager"
 
 # 控制台页面 referer（不同功能所在页面路径不同，按抓包原样使用）
 PAGE_MULTI_AGENT = "multi-agent"      # 剧本编辑/变量/发布 页
@@ -72,6 +74,25 @@ AGENT_MODE_NAMES = {
 def agent_mode_name(mode) -> str:
     """AgentMode 数值 -> 剧本类型名称（未知值返回原值字符串）。"""
     return AGENT_MODE_NAMES.get(mode, str(mode or ""))
+
+
+# 长期记忆 / 记忆 Agent（2026-11-27 控制台新增能力）：
+# - 剧本 config 出现 LongTermMemoryCfg{MemoryAgentID, MemoryAgentVersion}
+#   即表示该剧本已挂记忆 Agent（字段缺失=未挂载，无独立开关字段）；
+# - 记忆 Agent 列表/详情走 console cookie 鉴权（非 CloudLadder/JWT），
+#   接口见 client.list_memory_agents。
+# Status 取值 2026-11-27 实测：1=未发布（OnlineVersion=0）、2=已发布、
+# 3=已更新待发布（改动后未发布）。
+MEMORY_AGENT_STATUS_NAMES = {
+    1: "未发布",
+    2: "已发布",
+    3: "已更新待发布",
+}
+
+
+def memory_agent_status_name(status) -> str:
+    """记忆 Agent Status 数值 -> 描述（未知值返回原值字符串）。"""
+    return MEMORY_AGENT_STATUS_NAMES.get(status, str(status or ""))
 
 
 # ---------------------------------------------------------------- 时间归一化
@@ -2430,6 +2451,61 @@ class VolcAIBotClient:
             what="查询分析Agent配置") or {}
         return result.get("AgentConfig") or result
 
+    def list_memory_agents(self, page: int = 1,
+                           page_size: int = 100) -> tuple[list[dict], int]:
+        """GET /llm/memory_agent/list：记忆 Agent 列表，返回 (本页Agents, Total)。
+
+        2026-11-27 新增能力（控制台「构建 -> 长期记忆」页）：console
+        cookie 鉴权，不走 CloudLadder JWT。单条字段：MemoryAgentID /
+        Name / Description / Status（1 未发布、2 已发布、3 已更新待发布）/
+        OnlineVersion / MemoryKeyCount / Create|Update|Publish 相关字段。
+        """
+        body = self._request_json(
+            "GET", f"{BASE_URL}/console/api/v2/llm/memory_agent/list",
+            params={"Page": page, "PageSize": page_size,
+                    "SortField": 0, "SortOrder": 0},
+            referer=MEMORY_MGMT_REFERER, what="记忆Agent列表查询")
+        result = unwrap(body, "记忆Agent列表查询") or {}
+        agents = result.get("Agents") or []
+        return agents, result.get("Total") or len(agents)
+
+    def memory_agent_map(self) -> dict:
+        """记忆 Agent ID -> 元信息（进程内缓存；批量查询只取一次列表）。
+
+        返回 {id: {name, status, online_version, key_count, update_time}}。
+        列表取不到时返回 {}——查询剧本信息不应因记忆 Agent 不可用整体失败。
+        """
+        cached = getattr(self, "_memory_agent_cache", None)
+        if cached is not None:
+            return cached
+        mapping: dict[str, dict] = {}
+        try:
+            page = 1
+            while page <= 20:
+                agents, total = self.list_memory_agents(page=page,
+                                                        page_size=100)
+                if not agents:
+                    break
+                for a in agents:
+                    aid = a.get("MemoryAgentID") or ""
+                    if not aid:
+                        continue
+                    mapping[aid] = {
+                        "name": a.get("Name") or "",
+                        "status": memory_agent_status_name(a.get("Status")),
+                        "online_version": a.get("OnlineVersion"),
+                        "key_count": a.get("MemoryKeyCount"),
+                        "update_time": _fmt_ms_time(a.get("UpdateTime")),
+                    }
+                if len(mapping) >= (total or 0):
+                    break
+                page += 1
+        except Exception as e:  # noqa: BLE001 - 仅影响记忆字段展示
+            self.logger.warning("查询记忆Agent列表失败，记忆信息留空: %s", e)
+            return {}
+        self._memory_agent_cache = mapping
+        return mapping
+
     def get_script_analysis_agents(self, script_id: str | None = None,
                                    coords: dict | None = None,
                                    config: dict | None = None) -> dict:
@@ -2491,7 +2567,11 @@ class VolcAIBotClient:
         组合：agent/list（版本/状态）+ config（基础配置/ASR/分析Agent挂载）
         + prompt_config（LLM模型）+ hotword_tables（热词表名称）
         + release-launch（测试/线上版本发布详情）+ CloudLadder（分析Agent
-        名称/状态/更新时间）。
+        名称/状态/更新时间）+ 记忆 Agent（2026-11-27：config 的
+        LongTermMemoryCfg -> memory_agent/list 反查名称/状态/字段数）。
+
+        容错：CloudLadder（分析Agent）失败时降级为空并置
+        analysis_agents_error，其余字段正常返回。
 
         agent：可选传入 agent/list 的清单项（批量查询翻页收集时已含
         AgentName/版本等字段），可省一次 query_script 请求；coords 需
@@ -2515,8 +2595,16 @@ class VolcAIBotClient:
                 if t.get("id") == hotword_id:
                     hotword_name = t.get("name") or ""
                     break
-        analysis = self.get_script_analysis_agents(coords=coords,
-                                                   config=config)
+        # 分析Agents 走独立 CloudLadder 域（JWT），任一环节失败不应让整个
+        # 「查询剧本信息」失败（2026-11-27：cloud_ladder/token 404 时曾整体抛错）
+        analysis_error = ""
+        try:
+            analysis = self.get_script_analysis_agents(coords=coords,
+                                                       config=config)
+        except Exception as e:  # noqa: BLE001 - 降级为空并记录原因
+            analysis = {}
+            analysis_error = str(e)[:300]
+            self.logger.warning("查询分析Agent信息失败，已降级为空: %s", e)
         launch = self.get_release_launch(coords=coords)
         ti = launch.get("train_info") or {}
         oi = launch.get("online_info") or {}
@@ -2534,6 +2622,17 @@ class VolcAIBotClient:
         ar = config.get("AnswerRecognizeCfg") or {}
         answer_recognize_enabled = bool(ar.get("IsEnabled"))
         answer_recognize_text = str(ar.get("HangupText") or "")
+
+        # 长期记忆 / 记忆 Agent（2026-11-27 新增）：config 出现
+        # LongTermMemoryCfg{MemoryAgentID, MemoryAgentVersion} 即为已挂载
+        # （实测无独立开关字段，未挂载时该键缺失）；名称/状态/字段数按 ID
+        # 反查记忆 Agent 列表（memory_agent_map 进程内缓存，批量只查一次）。
+        # 未挂载时不查列表，避免无谓请求。
+        ltm = config.get("LongTermMemoryCfg") or {}
+        memory_agent_id = str(ltm.get("MemoryAgentID") or "")
+        memory_meta = self.memory_agent_map().get(memory_agent_id) \
+            if memory_agent_id else {}
+        memory_meta = memory_meta or {}
 
         # 剧本修改时间（agent/list 的 UpdateTime，ms）与发布判断
         # （prompt 2026-10-12：修改时间<=线上版本发布时间=修改已随发布生效）
@@ -2572,7 +2671,17 @@ class VolcAIBotClient:
             "answer_recognize_enabled":
                 "开启" if answer_recognize_enabled else "未开启",
             "answer_recognize_text": answer_recognize_text,
+            # 长期记忆 / 记忆 Agent（2026-11-27）
+            "long_term_memory_enabled":
+                "开启" if memory_agent_id else "未开启",
+            "memory_agent_id": memory_agent_id,
+            "memory_agent_name": memory_meta.get("name", ""),
+            "memory_agent_version": str(ltm.get("MemoryAgentVersion") or ""),
+            "memory_agent_status": memory_meta.get("status", ""),
+            "memory_agent_key_count": memory_meta.get("key_count", ""),
+            "memory_agent_update_time": memory_meta.get("update_time", ""),
             "analysis_agents": {t: info for t, info in by_type.items()},
+            "analysis_agents_error": analysis_error,
             "modify_time": modify_time,
             "modified_published": modified_published,
             "preview_publish": {

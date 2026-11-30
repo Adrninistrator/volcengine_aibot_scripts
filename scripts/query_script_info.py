@@ -10,6 +10,7 @@
 - bigasr/hotword_tables  热词表ID -> 名称
 - release-launch    测试/线上版本发布详情（版本号/更新时间/状态）
 - CloudLadder Agent/List  挂载的分析Agent 反查名称/状态/更新时间
+- llm/memory_agent/list   记忆 Agent 反查名称/状态/字段数（2026-11-27 新增）
 
 用法：
     python scripts/query_script_info.py llm_xxx
@@ -53,8 +54,18 @@ def render_info_md(info: dict) -> str:
         f"- 语音识别（ASR）设置-上传上下文：{info.get('asr_context_enabled')}",
         f"- 非真人接听识别开关：{info.get('answer_recognize_enabled')}",
         f"- 非真人接听识别后播报内容：{info.get('answer_recognize_text')}",
-        "",
+        f"- 长期记忆（记忆 Agent）：{info.get('long_term_memory_enabled')}",
     ]
+    if info.get("memory_agent_id"):
+        lines += [
+            f"  - 记忆Agent-ID：{info.get('memory_agent_id')}",
+            f"  - 记忆Agent-名称：{info.get('memory_agent_name', '')}",
+            f"  - 记忆Agent-版本：{info.get('memory_agent_version', '')}",
+            f"  - 记忆Agent-状态：{info.get('memory_agent_status', '')}",
+            f"  - 记忆字段数：{info.get('memory_agent_key_count', '')}",
+            f"  - 记忆Agent更新时间：{info.get('memory_agent_update_time', '')}",
+        ]
+    lines.append("")
     lines.append("## 分析Agents（挂载）")
     if info.get("analysis_agents"):
         lines.append("")
@@ -64,6 +75,9 @@ def render_info_md(info: dict) -> str:
                 t, a.get("id", ""), a.get("name", ""),
                 a.get("status", ""),
                 a.get("update_time_text", "")]))
+    elif info.get("analysis_agents_error"):
+        lines.append(f"（查询失败，未取到分析Agent信息："
+                     f"{info.get('analysis_agents_error')}）")
     else:
         lines.append("（未挂载）")
     lines.append("")

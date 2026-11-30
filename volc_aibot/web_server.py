@@ -1129,6 +1129,9 @@ SCRIPT_INFO_HEADERS = [
     "LLM模型", "语音识别（ASR）设置-引用热词表",
     "语音识别（ASR）设置-上传上下文",
     "非真人接听识别开关", "非真人接听识别后播报内容",
+    # 2026-11-27 新增：长期记忆 / 记忆 Agent（口径见 client.get_script_info）
+    "长期记忆开关", "记忆Agent-ID", "记忆Agent-名称", "记忆Agent-版本",
+    "记忆Agent-状态", "记忆Agent-记忆字段数",
     "信息抽取-ID", "信息抽取-名称", "信息抽取-状态", "信息抽取-更新时间",
     "线索定级-ID", "线索定级-名称", "线索定级-状态", "线索定级-更新时间",
     "通话总结-ID", "通话总结-名称", "通话总结-状态", "通话总结-更新时间",
@@ -1172,6 +1175,12 @@ def _script_info_row(info: dict) -> list:
         info.get("asr_context_enabled", ""),
         info.get("answer_recognize_enabled", ""),
         info.get("answer_recognize_text", ""),
+        info.get("long_term_memory_enabled", ""),
+        info.get("memory_agent_id", ""),
+        info.get("memory_agent_name", ""),
+        info.get("memory_agent_version", ""),
+        info.get("memory_agent_status", ""),
+        info.get("memory_agent_key_count", ""),
         *agent_cells("外呼-信息抽取"),
         *agent_cells("外呼-线索定级"),
         *agent_cells("外呼-通话总结"),
@@ -1305,6 +1314,9 @@ def build_quick_routes() -> list[Route]:
         start = _time.perf_counter()
         try:
             client = _get_quick_client()
+            # 2026-11-27：先取一次记忆 Agent 列表（进程内缓存，失败返回 {}），
+            # 避免每个剧本各查一次；未挂载记忆 Agent 的剧本不会触发查询
+            client.memory_agent_map()
             groups = client.query_project_groups()
             if group:
                 selected = [g for g in groups
@@ -1366,7 +1378,8 @@ def build_quick_routes() -> list[Route]:
                     errors += 1
                     if not only_unpublished:
                         rows.append([gname, sid, s.get("AgentName") or "",
-                                     "（查询失败）"] + [""] * 26)
+                                                            "（查询失败）"]
+                                                            + [""] * (len(SCRIPT_INFO_HEADERS) - 4))
                 else:
                     rows.append(r)
             if only_unpublished:
