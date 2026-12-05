@@ -2,8 +2,10 @@
 # -*- coding: utf-8 -*-
 """查询分析Agent列表：名称/ID/状态（已发布/未发布）/更新时间。
 
-接口（2026-09-06 抓包）：CloudLadder（igh.bytedance.com）
-- GET /console/api/v2/cloud_ladder/token（Cookie 鉴权）-> JWTToken；
+接口（2026-09-06 抓包；2026-12-04 更新鉴权）：
+- GET /console/api/v2/cloud_ladder/ticket（Cookie 鉴权）-> Ticket（60 秒）
+  → POST igh/Sca/UserCenter/Web/User/ParseTicket -> Token（JWT，约 30 天）
+  （旧 /cloud_ladder/token 已下线，返回 404）；
 - GET /Sca/CloudLadder/Agent/List?TypeIdentifiers=...（x-jwt-token 头，
   自动翻页收集全部；Status: 0=未发布 1=已发布）。
 

@@ -1712,6 +1712,8 @@ class VolcAIBotClient:
             task_ids: str | None = None,
             order_by: str | None = None,
             sort_type: int | None = None,
+            with_memory: bool = True,
+            memory_detail: bool = False,
             raw: bool = False,
             page_size: int = 100,
             max_pages: int = 200,
@@ -1745,6 +1747,14 @@ class VolcAIBotClient:
         - task_ids：任务ID（页面「任务名称」对应 TaskIDs）；
         - order_by/sort_type：排序字段（Duration/Rounds）与方向
           （1=升序、2=降序）；
+        - with_memory：**是否查询/输出「长期记忆」**（2026-12-05，默认
+          True=查）。False 时 records 不带「长期记忆」键、返回值不带
+          show_memory_extraction；服务端 call_list 本身总会返回该字段，
+          此开关只控制是否输出（不影响请求参数与分页）；
+        - memory_detail：在 with_memory 基础上**额外拉取每条通话的
+          记忆明细**（页面详情抽屉「长期记忆」表：关键记忆点/引用状态/值）。
+          数据源是会话日志 JSON 的 sessionConf.LongTermMemoryInfo，
+          **每条记录多一次请求**，仅建议在单页/少量记录时使用（默认 False）；
         - raw=True：records 返回服务端原始条目（含 IsDataPruned/
           SessionURL/SessionID 等，供导出通话文本使用）；
         - 单位换算：输入的秒统一乘 1000 传服务端。
@@ -1762,8 +1772,14 @@ class VolcAIBotClient:
 
         返回 {total, records: [{被叫号码/主叫号码/接通状态/SIP状态码/
         通话时长秒/交互轮次/环境类型/命中语音助手/意向等级/信息抽取/
-        短信状态/创建时间/通话ID...}], page_index?, total_pages?}
+        长期记忆/短信状态/创建时间/通话ID...}], show_memory_extraction?,
+        page_index?, total_pages?}
         （page_size 建议 20~100，抓包页面用 20）。
+
+        show_memory_extraction（2026-12-05）：响应顶层 ShowMemoryExtraction，
+        即通话明细页是否展示「长期记忆」列（剧本级开关）；
+        records[].长期记忆 取条目的 MemoryExtractionContent（原样字符串，
+        未提取时为空串）。
         """
         script_id = str(script_id or "").strip()
         if all_pages:
@@ -1805,6 +1821,7 @@ class VolcAIBotClient:
         total = 0
         truncated = False
         limited = False
+        show_memory_extraction = None
         for page in range(max_pages):
             payload: dict[str, Any] = {
                 "PageSize": page_size,
@@ -1850,6 +1867,9 @@ class VolcAIBotClient:
                              f"?groupId={gid}&scriptName={script_id}"),
                     what="查询通话明细")
                 result = unwrap(body, "查询通话明细") or {}
+                if show_memory_extraction is None:
+                    # 剧本级开关：是否展示「长期记忆」列（2026-12-05 新增）
+                    show_memory_extraction = result.get("ShowMemoryExtraction")
             except ApiError as e:
                 # 服务端翻页上限（Code=101"翻页不支持超过10000条，
                 # 请通过导出查看"；实测 psi=500×20 报错、490 OK——错误在
@@ -1862,8 +1882,18 @@ class VolcAIBotClient:
                         break
                 raise
             data = result.get("Data") or []
-            records.extend(data if raw
-                           else [self._call_record_row(c) for c in data])
+            for c in data:
+                if raw:
+                    records.append(c)
+                    continue
+                row = self._call_record_row(c, with_memory)
+                if with_memory and memory_detail:
+                    # 每条多一次会话日志请求（页面详情抽屉同源数据）
+                    detail = self._fetch_call_memory_items(c)
+                    row["长期记忆明细"] = detail.get("items") or []
+                    if detail.get("error"):
+                        row["长期记忆取数错误"] = detail["error"]
+                records.append(row)
             total = result.get("Count") or 0
             # 导出 limit：只收集需要的条数，避免大剧本全量翻页（B2）
             if (all_pages and max_records is not None
@@ -1874,7 +1904,7 @@ class VolcAIBotClient:
             # 单页模式：取一页即返回（附页信息供翻页）
             if page_index is not None:
                 import math
-                return {
+                page_out = {
                     "total": total,
                     "count": len(records),
                     "records": records,
@@ -1884,9 +1914,14 @@ class VolcAIBotClient:
                     "page_size": page_size,
                     "mode": "单页（page_index 指定；all_pages=True 才收集全部）",
                 }
+                if with_memory:
+                    page_out["show_memory_extraction"] = show_memory_extraction
+                return page_out
             if not data or len(records) >= total:
                 break
         out = {"total": total, "count": len(records), "records": records}
+        if with_memory:
+            out["show_memory_extraction"] = show_memory_extraction
         if limited:
             out["limited"] = True
         if not truncated and not limited and total and len(records) < total:
@@ -1908,12 +1943,20 @@ class VolcAIBotClient:
         return out
 
     @staticmethod
-    def _call_record_row(c: dict) -> dict:
-        """call_list 响应条目 -> prompt 输出字段（13 项）。
+    def _call_record_row(c: dict, with_memory: bool = True) -> dict:
+        """call_list 响应条目 -> prompt 输出字段（默认 14 项）。
+
+        with_memory=False 时去掉「长期记忆」键（返回 13 项）。
 
         命中语音助手三态（prompt 2026-09-07：IsNonhumanAnswer）：
         true -> 是；false -> 否；键缺失/None（空）-> 未启用识别能力
         （抓包实证：llm_lxnt_bjffj 未启用识别，记录整个键缺失）。
+
+        长期记忆（2026-12-05 新增）：通话明细页新增「长期记忆」列，数据源为
+        call_list 条目的 `MemoryExtractionContent`（原样字符串，通常是 JSON
+        数组文本；未提取/尚未获取时为空字符串）。是否展示由 Result 顶层的
+        `ShowMemoryExtraction` 控制（剧本级开关），原样透出为
+        show_memory_extraction。
         """
         grading = c.get("GradingInfo") or {}
         sms = c.get("SmsInfo") or {}
@@ -1922,7 +1965,7 @@ class VolcAIBotClient:
             nonhuman = "未启用识别能力"
         else:
             nonhuman = "是" if v else "否"
-        return {
+        row = {
             "被叫号码": c.get("PhoneNumber") or "",
             "主叫号码": c.get("ani") or "",
             "接通状态": "已接通" if c.get("IsConnected") else "未接通",
@@ -1933,10 +1976,54 @@ class VolcAIBotClient:
             "命中语音助手": nonhuman,
             "意向等级": grading.get("RobotGrading") or "",
             "信息抽取": c.get("InfoExtraction") or "",
+            # 2026-12-05：通话明细页新增「长期记忆」列（信息抽取与短信状态之间）
+            "长期记忆": c.get("MemoryExtractionContent") or "",
             "短信状态": sms.get("Status") or "",
             "创建时间": c.get("CreateDate") or "",
             "通话ID": c.get("CallID") or "",
         }
+        if not with_memory:
+            # 开关关闭：不输出该列（去掉键，列序保持其余 13 项不变）
+            row.pop("长期记忆", None)
+        return row
+
+    def _fetch_call_memory_items(self, record: dict) -> dict:
+        """取一条通话的「长期记忆」明细（2026-12-05，页面详情抽屉同源）。
+
+        数据源：会话日志 JSON 的 `sessionConf.LongTermMemoryInfo`
+        （页面「查看详细 → 长期记忆」表：关键记忆点 / 引用状态 / 值；
+        抓包实证，2026-12-05）。逐轮记忆见 dialog_series_by_time 的
+        `DialogExtra.LongTermMemoryInfo`，此处取整通快照。
+
+        返回 {"items": [{关键记忆点, key, 引用状态, 记忆值}], "error"?}；
+        数据已清除 / 无日志 / 无记忆时 items 为空数组（不抛错，避免
+        批量查询因个别记录失败中断）。
+        """
+        try:
+            log = self.fetch_call_transcript(record)
+        except Exception as e:  # noqa: BLE001 - 单条失败不影响整体
+            return {"items": [], "error": str(e)[:200]}
+        sc = log.get("sessionConf") or {}
+        raw = sc.get("LongTermMemoryInfo")
+        data = raw
+        if isinstance(raw, str):
+            try:
+                data = json.loads(raw) if raw.strip() else []
+            except ValueError:
+                data = []
+        if not isinstance(data, list):
+            data = []
+        items: list[dict] = []
+        for it in data:
+            if not isinstance(it, dict):
+                continue
+            items.append({
+                "关键记忆点": it.get("name") or it.get("key") or "",
+                "key": it.get("key") or "",
+                "引用状态": "已引用" if it.get("is_referenced") else "未引用",
+                "记忆值": it.get("value") or "",
+            })
+        return {"items": items}
 
     def _call_record_groups(self) -> list[dict]:
         """通话明细权限（llm_dialog_record）可见的项目组。"""
@@ -2320,23 +2407,56 @@ class VolcAIBotClient:
     # ------------------------------------------------- 分析Agents（CloudLadder）
 
     def get_cloud_ladder_token(self, refresh: bool = False) -> str:
-        """GET /console/api/v2/cloud_ladder/token（Cookie 鉴权）-> JWTToken。
+        """cloud_ladder/ticket -> ParseTicket -> JWT（2026-12-04 改造）。
 
-        CloudLadder（igh.bytedance.com）接口鉴权头 x-jwt-token 使用。
-        token 与 Cookie 快照绑定缓存：同一登录态不重复获取。
+        控制台已下线 `GET /console/api/v2/cloud_ladder/token`（2026-12-04 实测
+        两个账号均 HTTP 404，导致分析Agents（信息抽取/线索定级/通话总结）
+        全部取不到）。现链路（CDP 抓包实证）：
+        1) GET  /console/api/v2/cloud_ladder/ticket（Cookie 鉴权）
+               -> Result.Ticket（ExpiresIn 60 秒，一次性票据）
+        2) POST {CLOUD_LADDER_BASE}/Sca/UserCenter/Web/User/ParseTicket
+               body {"Ticket": ..., "Target": 1}
+               -> Result.Token（JWT，ExpiresIn 约 30 天）
+        JWT 作为 x-jwt-token 头访问 CloudLadder 接口；不需要 igh 域 Cookie。
+
+        JWT 与 Cookie 快照绑定缓存：同一登录态不重复获取（ticket 仅 60 秒
+        有效，故不能缓存 ticket 本身）。
         """
         with self._resolve_lock:
             cached = self._ladder_token
             snap = self._cookie_snapshot()
         if cached and cached[0] == snap and not refresh:
             return cached[1]
+
         body = self._request_json(
-            "GET", f"{BASE_URL}/console/api/v2/cloud_ladder/token",
+            "GET", f"{BASE_URL}/console/api/v2/cloud_ladder/ticket",
             referer=f"{BASE_URL}/aibot/agents",
-            what="获取CloudLadder token")
-        token = (unwrap(body, "获取CloudLadder token") or {}).get("JWTToken") or ""
+            what="获取CloudLadder ticket")
+        ticket = (unwrap(body, "获取CloudLadder ticket") or {}).get("Ticket") or ""
+        if not ticket:
+            raise ApiError("获取 CloudLadder ticket 失败：响应无 Ticket")
+        resp = requests.post(
+            f"{CLOUD_LADDER_BASE}/Sca/UserCenter/Web/User/ParseTicket",
+            json={"Ticket": ticket, "Target": 1},
+            timeout=self.timeout, verify=False,
+            headers={
+                "accept": "application/json, text/plain, */*",
+                "content-type": "application/json; charset=UTF-8",
+                "origin": CLOUD_LADDER_BASE,
+                "referer": LADDER_REFERER_AGENTS,
+                "user-agent": USER_AGENT,
+            })
+        if resp.status_code != 200:
+            raise ApiError(f"CloudLadder ParseTicket 失败：HTTP "
+                           f"{resp.status_code} {resp.text[:200]}")
+        try:
+            data = resp.json()
+        except ValueError:
+            raise ApiError(f"CloudLadder ParseTicket 返回非 JSON: "
+                           f"{resp.text[:200]}")
+        token = (unwrap(data, "CloudLadder ParseTicket") or {}).get("Token") or ""
         if not token:
-            raise ApiError("获取 CloudLadder token 失败：响应无 JWTToken")
+            raise ApiError("获取 CloudLadder token 失败：ParseTicket 响应无 Token")
         with self._resolve_lock:
             self._ladder_token = (snap, token)
         return token

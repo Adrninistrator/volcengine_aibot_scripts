@@ -420,9 +420,11 @@ publish_online(script_id)
   grading?/labeled_grading?/duration_op?/duration_value?或duration_min/max?/
   answer_recognize?/search_id?/search_type?/env?/is_connected?/task_ids?/
   order_by?/sort_type?, page_index?, all_pages?, page_size=100,
-  include_records?)：查询通话明细（被叫/主叫号码、接通状态、SIP码、
-  时长秒、轮次、环境、命中语音助手、意向等级、信息抽取、短信状态、
-  创建时间、通话ID）。筛选条件与通话明细页一致；**默认只查第一页**
+  with_memory=true?, include_records?)：查询通话明细（被叫/主叫号码、接通状态、SIP码、
+  时长秒、轮次、环境、命中语音助手、意向等级、信息抽取、**长期记忆**
+  （2026-12-05 新增，= 页面同名列 MemoryExtractionContent，原样文本）、
+  短信状态、创建时间、通话ID；另返回 show_memory_extraction 表示该剧本
+  是否开启长期记忆展示）。筛选条件与通话明细页一致；**默认只查第一页**
   （page_index=0），需要全量时传 `all_pages=true`（约 1 万条上限，
   触达返回 truncated/warning）。默认返回 total + 前 5 条样例 +
   result_file；`include_records=true` 才返回完整数组。结果落盘 result 目录。
@@ -1735,6 +1737,8 @@ def query_call_records(group_name: str, script_id: str,
                        page_index: int | None = 0,
                        all_pages: bool = False,
                        page_size: int = 100,
+                       with_memory: bool = True,
+                       memory_detail: bool = False,
                        include_records: bool = False) -> dict:
     """查询通话明细（外呼通话记录，POST llm/call_list）。
 
@@ -1756,6 +1760,11 @@ def query_call_records(group_name: str, script_id: str,
     - env：可选，"preview"（测试）/"online"（线上）；
     - is_connected：可选，True=接通 / False=未接通；
     - task_ids：可选，任务ID（页面「任务名称」对应的 TaskIDs）；
+    - with_memory：可选，**是否查询/输出「长期记忆」列**（默认 True=查；
+      传 False 时 records 不含该键，也不返回 show_memory_extraction）；
+    - memory_detail：可选，是否**额外拉每条通话的记忆明细**（页面详情抽屉
+      「长期记忆」表：关键记忆点/引用状态/值，来自会话日志 JSON）。
+      **每条记录多一次请求**，仅在结果条数少时开启（默认 False）；
     - order_by / sort_type：可选，排序字段 Duration/Rounds 与方向
       （1=升序、2=降序）；
     - page_index：分页页号（**0 基**，默认 0=只查第一页；返回带
@@ -1779,6 +1788,7 @@ def query_call_records(group_name: str, script_id: str,
         is_connected=is_connected, task_ids=task_ids,
         order_by=order_by, sort_type=sort_type,
         page_size=page_size, page_index=page_index,
+        with_memory=with_memory, memory_detail=memory_detail,
         all_pages=all_pages)
     out_dir = new_result_dir("查询通话明细")
     # 请求参数全量记录（prompt 2026-09-07：有指定的请求参数都要记录；
@@ -1804,6 +1814,8 @@ def query_call_records(group_name: str, script_id: str,
         "接通状态": ("未指定" if is_connected is None
                     else ("接通" if is_connected else "未接通")),
         "任务ID": _v(task_ids),
+        "长期记忆": "查" if with_memory else "不查",
+        "长期记忆明细": "查" if (with_memory and memory_detail) else "不查",
         "排序字段": _v(order_by),
         "排序方向": _v(sort_type),
         "分页-页号": ("全部收集" if all_pages
@@ -1815,18 +1827,37 @@ def query_call_records(group_name: str, script_id: str,
     write_json(out_dir / "records.json", r)
     md = ["# 查询通话明细 " + script_id, "", "## 请求参数", ""]
     md += [f"- {k}：{v}" for k, v in params.items()]
+    # 输出列（2026-12-05：「长期记忆」受 with_memory 开关控制）
+    cols = ["被叫号码", "主叫号码", "接通状态", "SIP状态码", "通话时长/秒",
+            "交互轮次", "环境类型", "命中语音助手", "意向等级", "信息抽取"]
+    if with_memory:
+        cols.append("长期记忆")
+    cols += ["短信状态", "创建时间", "通话ID"]
     md += ["", f"- 总数：{r['total']}", f"- 本次收集：{r['count']} 条",
-           "", "## 通话记录", "",
-           "\t".join(["被叫号码", "主叫号码", "接通状态", "SIP状态码",
-                      "通话时长/秒", "交互轮次", "环境类型", "命中语音助手",
-                      "意向等级", "信息抽取", "短信状态", "创建时间",
-                      "通话ID"])]
+           "", "## 通话记录", "", "\t".join(cols)]
     for rec in r["records"]:
         md.append("\t".join(
-            " ".join(str(rec.get(c, "") or "").split()) for c in
-            ["被叫号码", "主叫号码", "接通状态", "SIP状态码", "通话时长/秒",
-             "交互轮次", "环境类型", "命中语音助手", "意向等级", "信息抽取",
-             "短信状态", "创建时间", "通话ID"]))
+            " ".join(str(rec.get(c, "") or "").split()) for c in cols))
+    if with_memory and memory_detail:
+        # 长期记忆明细（页面详情抽屉同源；2026-12-05）
+        md += ["", "## 长期记忆明细", ""]
+        any_detail = False
+        for rec in r["records"]:
+            items = rec.get("长期记忆明细") or []
+            if not items and not rec.get("长期记忆取数错误"):
+                continue
+            any_detail = True
+            md += [f"### {rec.get('通话ID', '')}", "",
+                   "关键记忆点\t引用状态\t记忆值"]
+            for it in items:
+                md.append("\t".join(
+                    " ".join(str(it.get(k, "") or "").split())
+                    for k in ("关键记忆点", "引用状态", "记忆值")))
+            if rec.get("长期记忆取数错误"):
+                md.append(f"（取数失败：{rec['长期记忆取数错误']}）")
+            md.append("")
+        if not any_detail:
+            md.append("（本次记录均无长期记忆数据）")
     (out_dir / "records.md").write_text(
         "\n".join(md) + "\n", encoding="utf-8")
     out = {

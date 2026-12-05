@@ -7,8 +7,10 @@
 - 过滤（与通话明细页一致）：意向等级（非固定值）/人工标记等级/通话时长
   （大于等于|小于|介于，秒）/命中语音助手（是|否|未启用识别能力）/
   通话id或被叫号码/任务ID/环境类型/接通状态/排序；
-- 输出（13 字段）：被叫号码/主叫号码/接通状态/SIP状态码/通话时长秒/
-  交互轮次/环境类型/命中语音助手/意向等级/信息抽取/短信状态/创建时间/通话ID；
+- 输出（14 字段）：被叫号码/主叫号码/接通状态/SIP状态码/通话时长秒/
+  交互轮次/环境类型/命中语音助手/意向等级/信息抽取/长期记忆/短信状态/
+  创建时间/通话ID（长期记忆 2026-12-05 新增，对应页面同名列；
+  默认查询并输出，`--no-memory` 可关闭）；
 - 默认只查第一页；--all-pages 才自动翻页收集全部（受约 1 万条上限）。
 
 用法：
@@ -42,10 +44,10 @@ from volc_aibot.client import VolcAIBotClient          # noqa: E402
 from volc_aibot.logging_util import setup_logging      # noqa: E402
 from volc_aibot.result import new_result_dir, write_json  # noqa: E402
 
-# 输出列（prompt 约定 13 字段，\t 分隔）
+# 输出列（prompt 约定字段，\t 分隔；2026-12-05 增加「长期记忆」14 字段）
 COLUMNS = ["被叫号码", "主叫号码", "接通状态", "SIP状态码", "通话时长/秒",
            "交互轮次", "环境类型", "命中语音助手", "意向等级", "信息抽取",
-           "短信状态", "创建时间", "通话ID"]
+           "长期记忆", "短信状态", "创建时间", "通话ID"]
 
 
 def main() -> int:
@@ -97,6 +99,11 @@ def main() -> int:
                          "传 1=第二页）")
     ap.add_argument("--all-pages", action="store_true",
                     help="自动翻页收集全部（受服务端约 1 万条上限约束）")
+    ap.add_argument("--no-memory", action="store_true",
+                    help="不查询/不输出「长期记忆」列（默认查询并输出）")
+    ap.add_argument("--memory-detail", action="store_true",
+                    help="额外拉取每条通话的长期记忆明细（关键记忆点/引用状态/"
+                         "值，来自会话日志；每条多一次请求，少条数时用）")
     ap.add_argument("--cookie-api", default=None,
                     help="chrome_capture_operate Cookie 服务地址")
     args = ap.parse_args()
@@ -130,7 +137,12 @@ def main() -> int:
         env=args.env, is_connected=is_connected, task_ids=args.task_ids,
         order_by=args.order_by, sort_type=args.sort_type,
         page_size=args.page_size,
-        page_index=args.page_index, all_pages=args.all_pages)
+        page_index=args.page_index, all_pages=args.all_pages,
+        with_memory=not args.no_memory,
+        memory_detail=(args.memory_detail and not args.no_memory))
+    # 输出列：默认含「长期记忆」，--no-memory 时去掉该列
+    columns = [c for c in COLUMNS
+               if not (c == "长期记忆" and args.no_memory)]
 
     if not args.all_pages:
         print(f"查询通话明细：共 {r['total']} 条（{r['total_pages']} 页），"
@@ -164,9 +176,21 @@ def main() -> int:
     if conds:
         print("  过滤条件：" + "；".join(conds))
     for rec in r["records"][:20]:
-        print("  " + "\t".join(str(rec.get(c, "")) for c in COLUMNS))
+        print("  " + "\t".join(str(rec.get(c, "")) for c in columns))
     if r["count"] > 20:
         print(f"  …（其余 {r['count'] - 20} 条见结果文件）")
+    if args.memory_detail and not args.no_memory:
+        for rec in r["records"][:20]:
+            items = rec.get("长期记忆明细") or []
+            if not items and not rec.get("长期记忆取数错误"):
+                continue
+            print(f"  长期记忆明细 {rec.get('通话ID', '')}：")
+            for it in items:
+                print("    " + "\t".join([
+                    str(it.get("关键记忆点", "")), str(it.get("引用状态", "")),
+                    " ".join(str(it.get("记忆值", "")).split())[:120]]))
+            if rec.get("长期记忆取数错误"):
+                print(f"    （取数失败：{rec['长期记忆取数错误']}）")
 
     out_dir = new_result_dir("查询通话明细")
     # 请求参数全量记录（prompt 2026-09-07：有指定的请求参数都要记录；
@@ -186,6 +210,9 @@ def main() -> int:
         "环境类型": _v(args.env),
         "接通状态": _v(is_connected),
         "任务ID": _v(args.task_ids),
+        "长期记忆": "不查" if args.no_memory else "查",
+        "长期记忆明细": ("不查" if (args.no_memory or not args.memory_detail)
+                         else "查"),
         "排序字段": _v(args.order_by),
         "排序方向": _v(args.sort_type),
         "通话时长-判断方式": _v(args.duration_op),
@@ -205,10 +232,10 @@ def main() -> int:
     md += [f"- {k}：{v}" for k, v in params.items()]
     md += ["", f"- 总数：{r['total']}",
            f"- 本次收集：{r['count']} 条"]
-    md += ["", "## 通话记录", "", "\t".join(COLUMNS)]
+    md += ["", "## 通话记录", "", "\t".join(columns)]
     for rec in r["records"]:
         md.append("\t".join(
-            " ".join(str(rec.get(c, "") or "").split()) for c in COLUMNS))
+            " ".join(str(rec.get(c, "") or "").split()) for c in columns))
     (out_dir / "records.md").write_text(
         "\n".join(md) + "\n", encoding="utf-8")
     print(f"结果已写入: {out_dir}")
